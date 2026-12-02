@@ -2,7 +2,7 @@ import { config as appConfig } from '../src/config.js';
 import { runAgentAction } from '../src/agentActions.js';
 
 export const config = {
-  maxDuration: 20
+  maxDuration: 60
 };
 
 // Endpoint REST simple (no MCP) sobre las mismas acciones — se mantiene por si

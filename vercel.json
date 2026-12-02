@@ -22,7 +22,7 @@
       "maxDuration": 20
     },
     "api/agentAction.ts": {
-      "maxDuration": 20
+      "maxDuration": 60
     },
     "api/mcp.ts": {
       "maxDuration": 60
