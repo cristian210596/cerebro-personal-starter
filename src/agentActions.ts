@@ -229,7 +229,13 @@ export async function runAgentAction(action: string, params: any) {
       const { file_base64, filename, mimetype, caption } = params;
       if (!file_base64 || !filename) throw new Error('Faltan file_base64 y/o filename.');
       const buffer = Buffer.from(String(file_base64), 'base64');
-      const mt = mimetype || 'application/octet-stream';
+      // El Atajo de iPhone no sabe el tipo MIME: se detecta por los primeros bytes.
+      const sniffed = buffer.subarray(0, 4).toString('hex');
+      const detected = sniffed.startsWith('ffd8') ? 'image/jpeg'
+        : sniffed === '89504e47' ? 'image/png'
+        : sniffed === '25504446' ? 'application/pdf'
+        : null;
+      const mt = (mimetype && mimetype !== 'application/octet-stream') ? mimetype : (detected || 'application/octet-stream');
       const cap = caption || '';
       const chatId = 0;
 
@@ -363,7 +369,13 @@ export async function runAgentAction(action: string, params: any) {
       const { file_base64, filename, mimetype, caption } = params;
       if (!file_base64 || !filename) throw new Error('Faltan file_base64 y/o filename.');
       const buffer = Buffer.from(String(file_base64), 'base64');
-      const mt = mimetype || 'application/octet-stream';
+      // El Atajo de iPhone no sabe el tipo MIME: se detecta por los primeros bytes.
+      const sniffed = buffer.subarray(0, 4).toString('hex');
+      const detected = sniffed.startsWith('ffd8') ? 'image/jpeg'
+        : sniffed === '89504e47' ? 'image/png'
+        : sniffed === '25504446' ? 'application/pdf'
+        : null;
+      const mt = (mimetype && mimetype !== 'application/octet-stream') ? mimetype : (detected || 'application/octet-stream');
       const cap = caption || '';
       return await tryGenericFallback(buffer, mt, filename, cap);
     }

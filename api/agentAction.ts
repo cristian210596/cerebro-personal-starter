@@ -34,7 +34,12 @@ export default async function handler(req: any, res: any) {
     return;
   }
 
-  const { action, params } = req.body || {};
+  // Atajo de iPhone "Compartir comprobante": manda un JSON plano
+  // { file_base64, filename, caption } sin action/params anidados.
+  const body = req.body || {};
+  const flat = !body.action && body.file_base64;
+  const action = flat ? 'import_document' : body.action;
+  const params = flat ? body : body.params;
   try {
     const result = await runAgentAction(String(action || ''), params || {});
     res.status(200).json({ ok: true, result });
