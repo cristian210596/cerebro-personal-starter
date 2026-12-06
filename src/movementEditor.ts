@@ -1,6 +1,6 @@
 import { supabase } from './supabaseClient.js';
 import { archiveNotionPage, syncNotionImportedMovements } from './notion.js';
-import { upsertMasterEntity, upsertEntityAlias } from './entityBrain.js';
+import { resolveEntityByName, addEntityAlias } from './entityLinks.js';
 
 // Edición y borrado de movimientos YA cargados (tabla finanzas_movimientos).
 // Antes solo se podía clasificar pendientes (classify_group / ignore_group); un movimiento
@@ -199,18 +199,26 @@ export async function updateMovement(movimientoId: string, input: MovementEditIn
   const current = await loadMovement(id);
 
   const effective: MovementEditInput = { ...input };
+  let entidadElegida: { id: string; nombre: string | null } | null = null;
   if (input.entidad != null && String(input.entidad).trim()) {
     const categoriaEntidad = cleanText(input.categoria) || current.categoria_financiera || null;
     const subcategoriaEntidad = input.categoria != null ? cleanText(input.subcategoria) : (cleanText(input.subcategoria) ?? current.subcategoria_financiera ?? null);
-    const master = await upsertMasterEntity({ nombre: String(input.entidad).trim(), categoria: categoriaEntidad, subcategoria: subcategoriaEntidad });
-    effective.comercio = master.nombre;
-    if (input.guardar_alias) await upsertEntityAlias(master.id, current.comercio || current.descripcion || '', 'correccion_usuario');
+    // V01: usa la tabla real "entidades" (entityLinks). La vieja entidades_maestras no existe en Supabase.
+    void subcategoriaEntidad;
+    const resolved = await resolveEntityByName(String(input.entidad).trim(), { categoria: categoriaEntidad, create: true });
+    if (!resolved) throw new Error(`No pude resolver la entidad "${input.entidad}".`);
+    entidadElegida = resolved.entity;
+    effective.comercio = resolved.entity.nombre || String(input.entidad).trim();
+    if (input.guardar_alias) await addEntityAlias(resolved.entity, current.comercio || current.descripcion || '');
   }
 
   const { patch, imported, cambios } = buildMovementPatch(current, effective);
   // Si cambia el comercio, se suelta el vínculo de entidad para que el sync lo resuelva
   // de nuevo con el comercio corregido (si no, Notion seguiría mostrando la entidad vieja).
-  if (patch.comercio !== undefined) patch.entidad_id = null;
+  // Si el usuario eligió la entidad explícitamente, se vincula directo a esa.
+  if (entidadElegida) {
+    if (current.entidad_id !== entidadElegida.id) { patch.entidad_id = entidadElegida.id; cambios.push(`entidad → ${entidadElegida.nombre}`); }
+  } else if (patch.comercio !== undefined) patch.entidad_id = null;
 
   const { data: updated, error: updateError } = await supabase.from('finanzas_movimientos').update(patch).eq('id', id).select().single();
   if (updateError) throw updateError;

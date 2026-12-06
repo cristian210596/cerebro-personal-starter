@@ -216,6 +216,8 @@ export async function loadEntities(force = false): Promise<EntityRow[]> {
   return rows;
 }
 
+export async function addEntityAlias(entity: EntityRow, alias: string) { return addAlias(entity, alias); }
+
 async function addAlias(entity: EntityRow, alias: string) {
   const current = entity.alias || [];
   const key = normalizeText(alias);
