@@ -43,7 +43,19 @@ export default async function handler(req: any, res: any) {
       productos = { ok: false, error: prodError?.message || 'error desconocido' };
     }
 
-    return res.status(200).json({ ...result, calibReminders, productos });
+    // Notas de compra del Atajo: cruzar con movimientos nuevos y marcar huérfanas (>45 días).
+    let notasCompra: any = null;
+    try {
+      const { matchPurchaseNotes, markOrphanNotes } = await import('../src/purchaseNotes.js');
+      const match = await matchPurchaseNotes({ deadlineMs: Date.now() + 15_000 });
+      const orphans = await markOrphanNotes();
+      notasCompra = { vinculadas: match.vinculadas.length, a_confirmar: match.a_confirmar.length, ...orphans };
+    } catch (notasError: any) {
+      console.error('Cron notas de compra falló:', notasError);
+      notasCompra = { ok: false, error: notasError?.message || 'error desconocido' };
+    }
+
+    return res.status(200).json({ ...result, calibReminders, productos, notasCompra });
   } catch (error: any) {
     console.error('Cron mantenimiento falló:', error);
     return res.status(500).json({ ok: false, error: error?.message || 'error desconocido' });

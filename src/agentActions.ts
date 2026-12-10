@@ -21,6 +21,19 @@ import { withGemini } from './geminiPool.js';
 import { config } from './config.js';
 import { downloadStorageRef } from './processingQueue.js';
 import { findMovements, updateMovement, deleteMovement } from './movementEditor.js';
+import { savePurchaseNote, listPurchaseNotes, resolvePurchaseNote, matchPurchaseNotes } from './purchaseNotes.js';
+
+// Después de cargar un gasto/ticket a mano: ver si alguna nota de compra del Atajo es de esto.
+// Nunca rompe la acción principal.
+async function crossPurchaseNotes(budgetMs = 8_000) {
+  try {
+    const r = await matchPurchaseNotes({ deadlineMs: Date.now() + budgetMs, maxNotes: 20 });
+    return (r.vinculadas.length || r.a_confirmar.length) ? { vinculadas: r.vinculadas, a_confirmar: r.a_confirmar } : null;
+  } catch (error) {
+    console.error('No pude cruzar notas de compra:', error);
+    return null;
+  }
+}
 
 function isPdfOrSpreadsheet(filename: string, mimetype: string) {
   const f = (filename || '').toLowerCase();
@@ -133,6 +146,8 @@ async function tryGenericFallback(buffer: Buffer, mimeType: string, filename: st
 export async function runAgentAction(action: string, params: any) {
   switch (action) {
     case 'list_pending': {
+      // Primero cruzar notas de compra (pueden clasificar solas algún pendiente o anotarlo).
+      const notasCompra = await crossPurchaseNotes(10_000);
       const groups = await getGroupedPendingImportedMovements();
       // Paginado: con cientos de pendientes la respuesta completa superaba el
       // límite del conector y no se podía leer. El index sigue siendo global.
@@ -153,8 +168,10 @@ export async function runAgentAction(action: string, params: any) {
           categoria_sugerida: g.categoria_sugerida,
           subcategoria_sugerida: g.subcategoria_sugerida,
           fuente_sugerencia: g.fuente_sugerencia,
-          ejemplos: g.rows.slice(0, 2).map((r: any) => ({ fecha: r.fecha_movimiento, monto: r.monto, moneda: r.moneda || 'ARS', descripcion: shorten(r.descripcion_original) }))
-        })).slice(offset, offset + limit)
+          ejemplos: g.rows.slice(0, 2).map((r: any) => ({ fecha: r.fecha_movimiento, monto: r.monto, moneda: r.moneda || 'ARS', descripcion: shorten(r.descripcion_original), ...(r.raw_json?.nota_compra?.texto ? { nota_compra: shorten(r.raw_json.nota_compra.texto) } : {}) })),
+          notas_compra: g.rows.filter((r: any) => r.raw_json?.nota_compra?.texto).map((r: any) => ({ fecha: r.fecha_movimiento, monto: r.monto, nota: shorten(r.raw_json.nota_compra.texto) })).slice(0, 5)
+        })).slice(offset, offset + limit),
+        notas_compra: notasCompra || undefined
       };
     }
 
@@ -346,7 +363,9 @@ export async function runAgentAction(action: string, params: any) {
         notas: params.notas || 'Cargado por Claude leyendo la imagen (sin Gemini).'
       }, { fileName: params.filename || null, mimeType: params.mimetype || null });
       await syncPendingImportedMovementsToNotion();
+      const notasCompraTicket = await crossPurchaseNotes();
       return {
+        notas_compra: notasCompraTicket || undefined,
         ok: true,
         guardado: !result.duplicate,
         duplicate: !!result.duplicate,
@@ -396,7 +415,9 @@ export async function runAgentAction(action: string, params: any) {
         }
       }
       const mov = result.ok ? (result as any).persisted?.movimiento : null;
+      const notasCompraManual = result.ok ? await crossPurchaseNotes() : null;
       return {
+        notas_compra: notasCompraManual || undefined,
         ok: result.ok,
         texto: result.ok ? formatFinanceSaved(result) : `No lo reconocí como un gasto/finanza (${(result as any).reason || 'motivo desconocido'}).`,
         // Para verificar sin otra llamada: Gemini a veces pone la fecha de hoy en vez de la dicha.
@@ -502,6 +523,18 @@ export async function runAgentAction(action: string, params: any) {
       const { movimiento_id, confirmar, devolver_a_pendientes } = params;
       if (!movimiento_id) throw new Error('Falta movimiento_id (obtenerlo con find_movements).');
       return await deleteMovement(String(movimiento_id), { confirmar: confirmar === true, devolver_a_pendientes: devolver_a_pendientes === true });
+    }
+
+    case 'save_purchase_note': {
+      return await savePurchaseNote(params || {});
+    }
+
+    case 'list_purchase_notes': {
+      return await listPurchaseNotes(params || {});
+    }
+
+    case 'resolve_purchase_note': {
+      return await resolvePurchaseNote(params || {});
     }
 
     case 'save_note': {
@@ -856,8 +889,55 @@ export const AGENT_TOOLS = [
     }
   },
   {
+    name: 'save_purchase_note',
+    description: 'Anota una COMPRA/PAGO que Cristian acaba de hacer (ej. dictado por el Atajo: "acabo de comprar yerba y café en el chino, 8500, con la de MP"). NO crea un movimiento ni suma en reportes: guarda fecha/hora y el detalle, y cuando entra el movimiento real (notificación del banco/MP, resumen de tarjeta, ticket o gasto manual) se vincula solo y le agrega el detalle a la descripción (y la categoría si la nota la trae). Si el movimiento ya había entrado, lo vincula en el momento. Usar ESTA tool (no add_manual_expense ni save_note) cuando Cristian cuenta algo que acaba de comprar/pagar con tarjeta, MP, débito o transferencia. Pasar texto tal cual lo dijo y extraer SOLO lo que dijo explícitamente: monto (magnitud), comercio, medio_pago, categoria (solo si es obvia por lo que dijo), cuotas. No inventar. fecha_hora solo si dijo que fue en otro momento ("ayer a la tarde"): YYYY-MM-DD HH:mm hora Argentina; si no, se usa ahora. Devuelve texto_para_siri (respuesta corta para leer en voz alta) y, si aplica, aviso (ej. efectivo: no va a llegar movimiento, ofrecer add_manual_expense).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        texto: { type: 'string', description: 'Lo que dijo Cristian, tal cual' },
+        monto: { type: 'number', description: 'Total pagado, positivo, solo si lo dijo' },
+        moneda: { type: 'string', description: 'ARS por defecto' },
+        comercio: { type: 'string', description: 'Dónde compró, solo si lo dijo' },
+        medio_pago: { type: 'string', description: 'ej: Mercado Pago, Visa, Mastercard, débito, efectivo, transferencia' },
+        categoria: { type: 'string', description: 'Solo si es inequívoca (ej Supermercado, Comida afuera, Farmacia)' },
+        subcategoria: { type: 'string' },
+        cuotas: { type: 'number', description: 'Cantidad de cuotas si lo dijo' },
+        fecha_hora: { type: 'string', description: 'Solo si la compra NO fue recién: YYYY-MM-DD HH:mm (hora Argentina)' }
+      },
+      required: ['texto']
+    }
+  },
+  {
+    name: 'list_purchase_notes',
+    description: 'Lista las notas de compra del Atajo que todavía no tienen movimiento vinculado: pendiente (todavía no entró nada compatible), a_confirmar (hay candidatos y Cristian tiene que elegir; vienen en candidatos con tipo movimiento|importado, id, fecha, monto, descripcion, score) y huerfana (pasaron 45 días sin movimiento: probablemente efectivo u olvido). Antes de listar intenta vincular lo nuevo (recien_vinculadas). Usar cuando pregunte "qué notas de compra tengo sin vincular", al revisar pendientes, o después de cargar un resumen.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        estado: { type: 'string', description: 'Filtro: pendiente,a_confirmar,huerfana,vinculada,descartada (coma). Default: pendiente,a_confirmar,huerfana' },
+        incluir_vinculadas: { type: 'boolean' },
+        limit: { type: 'number' }
+      }
+    }
+  },
+  {
+    name: 'resolve_purchase_note',
+    description: 'Resuelve una nota de compra: accion "vincular" con movimiento_id (movimiento ya cargado, de los candidatos o de find_movements) o importado_id (fila pendiente de los candidatos) — agrega el detalle de la nota a la descripción, aplica la categoría de la nota si el movimiento no tenía una útil (o la que se pase en categoria), clasifica la fila pendiente si hay categoría, y sincroniza a Notion; "descartar" (no corresponde, ej. se anuló la compra); "reabrir" (deshacer un vínculo equivocado). Confirmar con Cristian cuál candidato antes de vincular.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nota_id: { type: 'string' },
+        accion: { type: 'string', description: 'vincular | descartar | reabrir' },
+        movimiento_id: { type: 'string' },
+        importado_id: { type: 'string' },
+        categoria: { type: 'string', description: 'Opcional: categoría a aplicar al vincular' },
+        subcategoria: { type: 'string' }
+      },
+      required: ['nota_id', 'accion']
+    }
+  },
+  {
     name: 'save_note',
-    description: 'Guarda una nota/idea/pendiente de tarea suelta que no es ni finanzas ni una pregunta — algo que el usuario quiere que quede anotado.',
+    description: 'Guarda una nota/idea/pendiente de tarea suelta que no es ni finanzas ni una pregunta — algo que el usuario quiere que quede anotado. Si es una compra/pago que acaba de hacer, usar save_purchase_note.',
     inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }
   }
 ];

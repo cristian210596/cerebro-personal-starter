@@ -2033,7 +2033,7 @@ async function createMovementFromImported(row: any) {
       tipo: resolveMovementTypeForImported(row, categoria),
       monto: Number(row.monto || 0),
       moneda: row.moneda || 'ARS',
-      descripcion: row.descripcion_original,
+      descripcion: withPurchaseNote(row.descripcion_original, row),
       categoria_financiera: categoria,
       subcategoria_financiera: subcategoria,
       medio_pago: row.tarjeta ? `${row.tarjeta} crédito` : row.proveedor || null,
@@ -2120,7 +2120,7 @@ async function mergeImportedIntoMovement(row: any, match: { movement: any; score
     monto: Number(row.monto || current.monto || 0),
     moneda: row.moneda || current.moneda || 'ARS',
     comercio: entity?.nombre || row.comercio_detectado || current.comercio || null,
-    descripcion: mergeDescription(current.descripcion, row.descripcion_original),
+    descripcion: withPurchaseNote(mergeDescription(current.descripcion, row.descripcion_original), row),
     medio_pago: current.medio_pago || (row.tarjeta ? `${row.tarjeta} crédito` : row.proveedor || null),
     tarjeta: current.tarjeta || row.tarjeta || null,
     banco_billetera: current.banco_billetera || row.proveedor || null,
@@ -2262,7 +2262,7 @@ export async function classifyImportedMovementByIndex(index: number, categoryTex
   return applyClassificationToRow(row, categoryText, saveRule, entidadNombre, detalle);
 }
 
-async function applyClassificationToRow(row: any, categoryText: string, saveRule: boolean, entidadNombre?: string | null, detalle?: string | null) {
+async function applyClassificationToRow(row: any, categoryText: string, saveRule: boolean, entidadNombre?: string | null, detalle?: string | null, opts: { aprender?: boolean } = {}) {
   const parsed = parseCategoryAndSubcategory(categoryText);
   if (!parsed.category) return { ok: false as const, message: 'Indicá categoría. Ejemplo: /clasificar 1 Suscripciones guardar regla' };
 
@@ -2279,7 +2279,7 @@ async function applyClassificationToRow(row: any, categoryText: string, saveRule
   let rule = null;
   if (saveRule) {
     rule = await saveCommerceRuleFromImported(updated, parsed.category, parsed.subcategory, true);
-  } else if (!isUselessCategory(parsed.category)) {
+  } else if (opts.aprender !== false && !isUselessCategory(parsed.category)) {
     // Aprende como sugerencia (aplicar_auto=false): la próxima vez el grupo viene
     // con categoria_sugerida, pero no se clasifica solo sin confirmación.
     try {
@@ -2324,6 +2324,16 @@ async function applyClassificationToRow(row: any, categoryText: string, saveRule
 
   await updateImportationState(row.importacion_id);
   return { ok: true as const, imported: updated, movement, rule, action, nextPending: await getNextPendingImportedMovement() };
+}
+
+// Clasifica UNA fila importada pendiente por id (la usan las notas de compra cuando la nota trae
+// categoría). aprender:false = no guarda sugerencia de categoría para el comercio (compra puntual).
+export async function classifyImportedRowById(id: string, categoryText: string, opts: { aprender?: boolean } = {}) {
+  const { data: row, error } = await supabase.from('finanzas_movimientos_importados').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  if (!row) return { ok: false as const, message: `No existe la fila importada ${id}.` };
+  if (row.estado !== 'pendiente_revision' || row.movimiento_id) return { ok: false as const, message: 'La fila ya no está pendiente.' };
+  return applyClassificationToRow(row, categoryText, false, null, null, opts);
 }
 
 // Agrupa pendientes por comercio para no tener que clasificar el mismo comercio
@@ -3239,7 +3249,20 @@ async function applyRulesToInsertedRows(rows: any[]) {
 
 // Patch autoProcess entry to use saved rules.
 async function autoProcessImportedRowsWithRules(rows: any[], opts: { deadlineMs?: number } = {}) {
-  return autoProcessImportedRows(await applyRulesToInsertedRows(rows), opts);
+  const stats: any = await autoProcessImportedRows(await applyRulesToInsertedRows(rows), opts);
+  // Notas de compra del Atajo: con movimientos nuevos, buscar si alguna nota pendiente es de esto.
+  // Liviano (sin clasificar ni sync extra) y con tope corto: lo llaman endpoints de 20s.
+  try {
+    const budget = Math.min(opts.deadlineMs ?? Infinity, Date.now() + 6_000);
+    if (rows.length && Date.now() < budget) {
+      const { matchPurchaseNotes } = await import('./purchaseNotes.js');
+      const notas = await matchPurchaseNotes({ deadlineMs: budget, maxNotes: 20, liviano: true });
+      if (notas.vinculadas.length || notas.a_confirmar.length) stats.notas_compra = notas;
+    }
+  } catch (notaError) {
+    console.error('No pude cruzar notas de compra con lo importado:', notaError);
+  }
+  return stats;
 }
 
 // Replace reference at runtime by exporting compatible helper name in code path above.
@@ -3692,6 +3715,16 @@ function textOverlapScore(a: string, b: string) {
   let hit = 0;
   for (const x of aa) if (bb.has(x)) hit += 1;
   return hit / Math.max(aa.size, bb.size);
+}
+
+// Si la fila importada quedó vinculada a una nota de compra (Atajo: "acabo de comprar X"),
+// lo que dijo Cristian se suma a la descripción del movimiento que se crea/concilia.
+function withPurchaseNote(desc: string, row: any) {
+  const nota = clean(row?.raw_json?.nota_compra?.texto);
+  const d = clean(desc);
+  if (!nota) return desc;
+  if (norm(d).includes(norm(nota))) return d;
+  return (d ? `${d} — Nota: ${nota}` : `Nota: ${nota}`).slice(0, 800);
 }
 
 function mergeDescription(current: string, imported: string) {
